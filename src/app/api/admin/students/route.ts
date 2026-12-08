@@ -135,6 +135,18 @@ export async function POST(request: Request) {
     };
 
     state.users.push(newStudent);
+    for (const exam of state.exams) {
+      if (
+        exam.organizationId === auth.user.organizationId &&
+        ["OPEN", "SCHEDULED", "IN_PROGRESS"].includes(exam.status)
+      ) {
+        const list = state.enrollments[exam.id] ?? [];
+        if (!list.includes(newStudent.id)) {
+          list.push(newStudent.id);
+          state.enrollments[exam.id] = list;
+        }
+      }
+    }
     saveDemoState(state);
 
     await recordAuditLog({
@@ -191,6 +203,24 @@ export async function POST(request: Request) {
     role: "STUDENT",
     is_active: true,
   });
+
+  // Auto-enroll newly created student into all active/open/scheduled exams
+  const { data: activeExams } = await admin
+    .from("exams")
+    .select("id")
+    .eq("organization_id", auth.user.organizationId)
+    .in("status", ["OPEN", "SCHEDULED", "IN_PROGRESS"]);
+
+  if (activeExams && activeExams.length > 0) {
+    await admin.from("exam_enrollments").upsert(
+      activeExams.map((e) => ({
+        exam_id: e.id,
+        student_id: userId,
+        enrolled_by: auth.user.id,
+      })),
+      { onConflict: "exam_id,student_id" }
+    );
+  }
 
   await recordAuditLog({
     actor: auth.user,

@@ -2,8 +2,9 @@ import { NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { z } from "zod";
 import { requireApiRole } from "@/lib/auth/session";
-import { isDemoMode } from "@/lib/env";
+import { hasSupabaseConfig, isDemoMode } from "@/lib/env";
 import { getDemoState, saveDemoState } from "@/lib/demo/store";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/services/audit";
 
 const importSchema = z.object({
@@ -38,7 +39,15 @@ export async function POST(request: Request) {
     const state = getDemoState();
     for (let i = 1; i < lines.length; i++) {
       const cols = lines[i].split(",").map((c) => c.trim());
-      const [fullName, email, registrationNumber, department = "Computer Science", semester = "Semester 4", division = "A", batch = "2024-2028"] = cols;
+      const [
+        fullName,
+        email,
+        registrationNumber,
+        department = "Computer Science",
+        semester = "Semester 4",
+        division = "A",
+        batch = "2024-2028",
+      ] = cols;
       if (!fullName || !email || !registrationNumber) {
         skipped++;
         continue;
@@ -52,8 +61,9 @@ export async function POST(request: Request) {
         skipped++;
         continue;
       }
+      const studentId = randomUUID();
       state.users.push({
-        id: randomUUID(),
+        id: studentId,
         email,
         fullName,
         role: "STUDENT",
@@ -69,6 +79,16 @@ export async function POST(request: Request) {
         mfaVerified: true,
         passwordHash: `demo-sha256:Init@${registrationNumber}`,
       });
+      for (const exam of state.exams) {
+        if (
+          exam.organizationId === auth.user.organizationId &&
+          ["OPEN", "SCHEDULED", "IN_PROGRESS"].includes(exam.status)
+        ) {
+          const list = state.enrollments[exam.id] ?? [];
+          list.push(studentId);
+          state.enrollments[exam.id] = list;
+        }
+      }
       created++;
     }
     saveDemoState(state);
@@ -83,5 +103,84 @@ export async function POST(request: Request) {
     return NextResponse.json({ created, skipped });
   }
 
-  return NextResponse.json({ error: "Not implemented" }, { status: 501 });
+  if (!hasSupabaseConfig()) {
+    return NextResponse.json({ error: "Supabase not configured" }, { status: 503 });
+  }
+
+  const admin = createSupabaseAdminClient();
+  const { data: activeExams } = await admin
+    .from("exams")
+    .select("id")
+    .eq("organization_id", auth.user.organizationId)
+    .in("status", ["OPEN", "SCHEDULED", "IN_PROGRESS"]);
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(",").map((c) => c.trim());
+    const [
+      fullName,
+      email,
+      registrationNumber,
+      department = "Computer Science",
+      semester = "Semester 4",
+      division = "A",
+      batch = "2024-2028",
+    ] = cols;
+    if (!fullName || !email || !registrationNumber) {
+      skipped++;
+      continue;
+    }
+
+    const { data: createdAuth, error: authErr } = await admin.auth.admin.createUser({
+      email,
+      password: `Init@${registrationNumber}`,
+      email_confirm: true,
+    });
+    if (authErr || !createdAuth.user) {
+      skipped++;
+      continue;
+    }
+
+    const userId = createdAuth.user.id;
+    await admin.from("profiles").upsert({
+      id: userId,
+      email,
+      full_name: fullName,
+      registration_number: registrationNumber,
+      department,
+      semester,
+      division,
+      batch,
+      is_active: true,
+      must_change_password: true,
+    });
+
+    await admin.from("organization_memberships").upsert({
+      organization_id: auth.user.organizationId,
+      user_id: userId,
+      role: "STUDENT",
+      is_active: true,
+    });
+
+    if (activeExams && activeExams.length > 0) {
+      await admin.from("exam_enrollments").upsert(
+        activeExams.map((e) => ({
+          exam_id: e.id,
+          student_id: userId,
+          enrolled_by: auth.user.id,
+        })),
+        { onConflict: "exam_id,student_id" }
+      );
+    }
+
+    created++;
+  }
+
+  await recordAuditLog({
+    actor: auth.user,
+    action: "STUDENTS_BULK_IMPORTED",
+    resourceType: "user",
+    details: { created, skipped },
+  });
+
+  return NextResponse.json({ created, skipped });
 }
